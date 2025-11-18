@@ -3,6 +3,9 @@ target/
 .mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/
 !**/src/test/**/target/
+# Ignore Wangchan model files
+src/main/resources/wangchan/
+wangchan_onnx/
 
 ### STS ###
 .apt_generated
@@ -31,3 +34,8 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# Optional: ignore large model weights
+*.onnx
+*.bin
+*.json

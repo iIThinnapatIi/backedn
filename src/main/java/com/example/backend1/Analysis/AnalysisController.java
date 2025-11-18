@@ -22,224 +22,174 @@ public class AnalysisController {
 
     private static final Logger log = LoggerFactory.getLogger(AnalysisController.class);
 
-    private final SentimentClient sentimentClient;
+    private final OnnxSentimentService onnx;
     private final AnalysisRepository analysisRepo;
     private final TweetRepository tweetRepo;
     private final PantipPostRepository pantipPostRepo;
     private final PantipCommentRepository pantipCommentRepo;
 
     public AnalysisController(
-            SentimentClient sentimentClient,
+            OnnxSentimentService onnx,
             AnalysisRepository analysisRepo,
             TweetRepository tweetRepo,
             PantipPostRepository pantipPostRepo,
             PantipCommentRepository pantipCommentRepo
     ) {
-        this.sentimentClient = sentimentClient;
+        this.onnx = onnx;
         this.analysisRepo = analysisRepo;
         this.tweetRepo = tweetRepo;
         this.pantipPostRepo = pantipPostRepo;
         this.pantipCommentRepo = pantipCommentRepo;
     }
 
-    // --- test ping ---
+    // ---- test ----
     @GetMapping("/ping")
     public String ping() {
-        return "OK";
+        return "OK - ONNX";
     }
 
-    // --- test echo body ---
-    @PostMapping("/echo")
-    public Map<String, Object> echo(@RequestBody Map<String, Object> body) {
-        return body;
-    }
-
-    // --- วิเคราะห์ข้อความเดียว (ใช้ตอนหน้าเว็บยิงทีละโพสต์) ---
+    // ============ วิเคราะห์ข้อความเดียว ============
+    // ถ้ามี TextRequest / AnalysisResult อยู่แล้วก็ใช้ต่อได้
     @PostMapping("/text")
-    public AnalysisResult analyze(@RequestBody TextRequest request) {
+    public AnalysisResult analyzeSingle(@RequestBody TextRequest request) {
 
-        log.info("Analyze text = {}", request.getText());
+        log.info("Analyze text (ONNX) = {}", request.getText());
 
         AnalysisResult result = new AnalysisResult();
         result.setText(request.getText());
 
-        // 1) โมเดล sentiment แบบเร็ว
-        QuickSentimentResponse quick = sentimentClient.quick(request.getText());
-        log.info("Quick result label={}, score={}", quick.getLabel(), quick.getScore());
-
+        OnnxSentimentService.SentimentResult quick = onnx.analyze(request.getText());
         result.setSentimentLabel(quick.getLabel());
         result.setSentimentScore(quick.getScore());
 
-        // 2) โมเดล ABSA
-        AbsaResponse absa = sentimentClient.absa(request.getText());
-        log.info("ABSA raw = {}", absa.getRaw());
-        result.setAbsaRaw(absa.getRaw());
+        // ตอนนี้ยังไม่ได้ทำ ABSA ด้วย ONNX → ใส่ null ไปก่อน
+        result.setAbsaRaw(null);
 
         return result;
     }
 
-    // ===========================
-    //        BATCH MODE
-    // ===========================
-
-    /**
-     * ดึงข้อมูลจาก tweet, pantip_post, pantip_comment
-     * ยิงไปหา Python (Sentiment API) แล้วเซฟลง social_analysis
-     */
+    // ================================
+    //           BATCH MODE
+    // ================================
     @PostMapping("/batch/all")
     @Transactional
     public Map<String, Object> batchAll() {
 
-        int fromTweets = analyzeTweets();
-        int fromPantipPosts = analyzePantipPosts();
-        int fromPantipComments = analyzePantipComments();
+        int t = analyzeTweets();
+        int pp = analyzePantipPosts();
+        int pc = analyzePantipComments();
 
-        Map<String, Object> summary = new HashMap<>();
-        summary.put("tweets_inserted", fromTweets);
-        summary.put("pantip_posts_inserted", fromPantipPosts);
-        summary.put("pantip_comments_inserted", fromPantipComments);
+        Map<String, Object> m = new HashMap<>();
+        m.put("tweets_inserted", t);
+        m.put("pantip_posts_inserted", pp);
+        m.put("pantip_comments_inserted", pc);
 
-        log.info("Batch summary = {}", summary);
-        return summary;
+        log.info("Batch summary (ONNX) = {}", m);
+        return m;
     }
 
-    // ---------- helper: tweet ----------
+    // ---------- Tweet ----------
     private int analyzeTweets() {
-        List<Tweet> tweets = tweetRepo.findAll();
+        List<Tweet> list = tweetRepo.findAll();
         int inserted = 0;
 
-        for (Tweet t : tweets) {
+        for (Tweet t : list) {
+
             String id = String.valueOf(t.getId());
 
-            // กันซ้ำ: ถ้าเคยวิเคราะห์แล้ว ข้าม
-            if (analysisRepo.existsById(id)) {
-                continue;
-            }
+            if (analysisRepo.existsById(id)) continue;
 
             String text = t.getText();
-            if (text == null || text.isBlank()) {
-                continue;
-            }
+            if (text == null || text.isBlank()) continue;
 
-            QuickSentimentResponse quick = sentimentClient.quick(text);
-            AbsaResponse absa = sentimentClient.absa(text);
+            OnnxSentimentService.SentimentResult quick = onnx.analyze(text);
 
-            Analysis row = new Analysis();
-            row.setId(id);
-            row.setText(text);
+            Analysis a = new Analysis();
+            a.setId(id);
+            a.setText(text);
+            a.setCreatedAt(t.getCreatedAt());       // Tweet.createdAt เป็น String
+            a.setPlatform("twitter");
+            a.setFaculty("ไม่ระบุ");
+            a.setSentiment(quick.getLabel());
+            a.setNsfw("normal");
+            a.setPoliteness("polite");
+            a.setFinalLabel(quick.getLabel());
 
-            try {
-                // ถ้า field createdAt เป็น LocalDateTime
-                row.setCreatedAt(t.getCreatedAt().toString());
-            } catch (Exception ex) {
-                row.setCreatedAt(null);
-            }
-
-            row.setPlatform("twitter");
-            row.setFaculty("ไม่ระบุ");
-            row.setSentiment(quick.getLabel());
-            row.setNsfw("normal");
-            row.setPoliteness("polite");
-            row.setFinalLabel(quick.getLabel());
-
-            analysisRepo.save(row);
+            analysisRepo.save(a);
             inserted++;
         }
 
-        log.info("analyzeTweets() inserted {}", inserted);
+        log.info("analyzeTweets(ONNX) inserted {}", inserted);
         return inserted;
     }
 
-    // ---------- helper: Pantip Post ----------
+    // ---------- Pantip Post ----------
     private int analyzePantipPosts() {
-        List<PantipPost> posts = pantipPostRepo.findAll();
+        List<PantipPost> list = pantipPostRepo.findAll();
         int inserted = 0;
 
-        for (PantipPost p : posts) {
+        for (PantipPost p : list) {
+
             String id = String.valueOf(p.getId());
 
-            if (analysisRepo.existsById(id)) {
-                continue;
-            }
+            if (analysisRepo.existsById(id)) continue;
 
-            // ใช้ content เป็นตัววิเคราะห์
             String text = p.getContent();
-            if (text == null || text.isBlank()) {
-                continue;
-            }
+            if (text == null || text.isBlank()) continue;
 
-            QuickSentimentResponse quick = sentimentClient.quick(text);
-            AbsaResponse absa = sentimentClient.absa(text);
+            OnnxSentimentService.SentimentResult quick = onnx.analyze(text);
 
-            Analysis row = new Analysis();
-            row.setId(id);
-            row.setText(text);
+            Analysis a = new Analysis();
+            a.setId(id);
+            a.setText(text);
+            a.setCreatedAt(p.getPostTime());   // String
+            a.setPlatform("pantip_post");
+            a.setFaculty("ไม่ระบุ");
+            a.setSentiment(quick.getLabel());
+            a.setNsfw("normal");
+            a.setPoliteness("polite");
+            a.setFinalLabel(quick.getLabel());
 
-            try {
-                row.setCreatedAt(p.getPostTime().toString());
-            } catch (Exception ex) {
-                row.setCreatedAt(null);
-            }
-
-            row.setPlatform("pantip_post");
-            row.setFaculty("ไม่ระบุ");
-            row.setSentiment(quick.getLabel());
-            row.setNsfw("normal");
-            row.setPoliteness("polite");
-            row.setFinalLabel(quick.getLabel());
-
-            analysisRepo.save(row);
+            analysisRepo.save(a);
             inserted++;
         }
 
-        log.info("analyzePantipPosts() inserted {}", inserted);
+        log.info("analyzePantipPosts(ONNX) inserted {}", inserted);
         return inserted;
     }
 
-    // ---------- helper: Pantip Comment ----------
+    // ---------- Pantip Comment ----------
     private int analyzePantipComments() {
-        List<PantipComment> comments = pantipCommentRepo.findAll();
+        List<PantipComment> list = pantipCommentRepo.findAll();
         int inserted = 0;
 
-        for (PantipComment c : comments) {
-            // prefix กัน id ชนกับ post
+        for (PantipComment c : list) {
+
             String id = "cmt-" + c.getId();
 
-            if (analysisRepo.existsById(id)) {
-                continue;
-            }
+            if (analysisRepo.existsById(id)) continue;
 
             String text = c.getText();
-            if (text == null || text.isBlank()) {
-                continue;
-            }
+            if (text == null || text.isBlank()) continue;
 
-            QuickSentimentResponse quick = sentimentClient.quick(text);
-            AbsaResponse absa = sentimentClient.absa(text);
+            OnnxSentimentService.SentimentResult quick = onnx.analyze(text);
 
-            Analysis row = new Analysis();
-            row.setId(id);
-            row.setText(text);
+            Analysis a = new Analysis();
+            a.setId(id);
+            a.setText(text);
+            a.setCreatedAt(c.getCommentedAt());   // String
+            a.setPlatform("pantip_comment");
+            a.setFaculty("ไม่ระบุ");
+            a.setSentiment(quick.getLabel());
+            a.setNsfw("normal");
+            a.setPoliteness("polite");
+            a.setFinalLabel(quick.getLabel());
 
-            try {
-                row.setCreatedAt(c.getCommentedAt().toString());
-            } catch (Exception ex) {
-                row.setCreatedAt(null);
-            }
-
-            row.setPlatform("pantip_comment");
-            row.setFaculty("ไม่ระบุ");
-            row.setSentiment(quick.getLabel());
-            row.setNsfw("normal");
-            row.setPoliteness("polite");
-            row.setFinalLabel(quick.getLabel());
-
-            analysisRepo.save(row);
+            analysisRepo.save(a);
             inserted++;
         }
 
-        log.info("analyzePantipComments() inserted {}", inserted);
+        log.info("analyzePantipComments(ONNX) inserted {}", inserted);
         return inserted;
     }
-
 }
